@@ -133,6 +133,19 @@ public:
 		int children = 0;
 	};
 
+	struct AssemblyMate {
+		struct Object {
+			std::string name;
+			std::string part;
+			int type;
+		};
+		long index;   // номер в коллекции, с 1
+		std::string name;
+		MateType type;
+		std::optional<Object> first, second;
+		std::optional<double> value;   // расстояние (мм) или угол (градусы)
+	};
+
 	struct ExportParams {
 		Format format;
 		bool objBody;
@@ -167,6 +180,9 @@ public:
 		virtual bool Rebuild() { return false; }
 		virtual bool SaveImage(const ImageParams& params, const std::string& path) { return false; }
 		virtual std::vector<Part> GetComponents() { return {}; }
+		virtual bool DeleteComponent(const Part& component) { return false; }
+		virtual std::vector<AssemblyMate> GetMates() { return {}; }
+		virtual bool DeleteMate(long index) { return false; }
 		virtual bool SaveAs(const ExportParams& params, const std::string& path) { return false; }
 		virtual Part GetTopPart() { return Part(); }
 		virtual std::unique_ptr<Node::NodeImpl> GetEditMacroObject() { return nullptr; }
@@ -220,6 +236,9 @@ public:
 	bool SaveImage(const ImageParams& params, const std::string& path) { return doc->SaveImage(params, path); }
 	// Компоненты сборки верхнего уровня (у детали — пусто)
 	std::vector<Part> GetComponents() { return doc->GetComponents(); }
+	bool DeleteComponent(const Part& component) { return doc->DeleteComponent(component); }
+	std::vector<AssemblyMate> GetMates() { return doc->GetMates(); }
+	bool DeleteMate(long index) { return doc->DeleteMate(index); }
 	Part GetTopPart() { return doc->GetTopPart(); }
 	NodeMacro GetEditMacroObject() { return NodeMacro(doc->GetEditMacroObject()); }
 	bool SaveAs(const ExportParams& params, const std::string& path) { return doc->SaveAs(params, path); }

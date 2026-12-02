@@ -50,6 +50,19 @@ class Doc3DApi7 : public Doc3D::Doc3DImpl {
 private:
 	K5::ksDocument3DPtr doc = nullptr;
 
+	K7::IMateConstraints3DPtr MateConstraints() const {
+		K7::IKompasDocument3DPtr doc7 = ToApi7<K7::IKompasDocument3DPtr>(doc);
+		K7::IPart7Ptr top = doc7 ? doc7->TopPart : nullptr;
+		return top ? top->MateConstraints : nullptr;
+	}
+
+	static std::optional<Doc3D::AssemblyMate::Object> MateObject(const K7::IModelObjectPtr& object) {
+		if (!object) return std::nullopt;
+		K7::IPart7Ptr owner = object->Part;
+		return Doc3D::AssemblyMate::Object{BstrToUtf8(object->Name), owner ? BstrToUtf8(owner->Name) : std::string(),
+		                                  static_cast<int>(object->ModelObjectType)};
+	}
+
 public:
 	K5::ksDocument3DPtr Document() const { return doc; }   // для видов чертежа (FindFace)
 
@@ -158,6 +171,42 @@ public:
 			parts.push_back(Part(std::make_unique<PartApi7>(doc, p)));
 		}
 		return parts;
+	}
+
+	bool DeleteComponent(const Part& component) override {
+		const auto* impl = dynamic_cast<const PartApi7*>(component.part.get());
+		if (!impl || impl->doc != doc || !impl->part || doc->IsDetail()) return false;
+		K5::ksPartPtr top = doc->GetPart(KConst3D::pTop_Part);
+		return top && impl->part != top && doc->DeleteObject(impl->part) != VARIANT_FALSE;
+	}
+
+	std::vector<Doc3D::AssemblyMate> GetMates() override {
+		std::vector<Doc3D::AssemblyMate> result;
+		K7::IMateConstraints3DPtr mates = MateConstraints();
+		if (!mates) return result;
+		const long count = mates->Count;
+		for (long i = 0; i < count; ++i) {
+			K7::IMateConstraint3DPtr mate = mates->GetMateConstraint3D(_variant_t(i));
+			if (!mate) continue;
+			const auto type = static_cast<MateType>(mate->ConstraintType);
+			K7::IModelObjectPtr first, second;
+			// У сопряжения с потерянной ссылкой один из объектов может быть недоступен.
+			if (FAILED(mate->get_BaseObject1(&first))) first = nullptr;
+			if (FAILED(mate->get_BaseObject2(&second))) second = nullptr;
+			Doc3D::AssemblyMate item{i + 1, BstrToUtf8(mate->Name), type,
+			                         MateObject(first), MateObject(second), std::nullopt};
+			if (type == MateDistance || type == MateAngle) item.value = mate->ParamValue;
+			result.push_back(std::move(item));
+		}
+		return result;
+	}
+
+	bool DeleteMate(long index) override {
+		K7::IMateConstraints3DPtr mates = MateConstraints();
+		if (!mates || index < 1 || index > mates->Count) return false;
+		K7::IMateConstraint3DPtr mate = mates->GetMateConstraint3D(_variant_t(index - 1));
+		K7::IKompasDocument1Ptr doc7 = ToApi7<K7::IKompasDocument1Ptr>(doc);
+		return mate && doc7 && doc7->Delete(_variant_t(static_cast<IDispatch*>(mate.GetInterfacePtr()))) != VARIANT_FALSE;
 	}
 
 	bool SaveImage(const Doc3D::ImageParams& params, const std::string& path) override {
@@ -378,9 +427,7 @@ public:
 		// во время процесса работает, но в дереве появляется только после переоткрытия документа
 		K7::IModelObjectPtr obj1 = ToApi7<K7::IModelObjectPtr>(n1->def);
 		K7::IModelObjectPtr obj2 = ToApi7<K7::IModelObjectPtr>(n2->def);
-		K7::IKompasDocument3DPtr doc7 = ToApi7<K7::IKompasDocument3DPtr>(doc);
-		K7::IPart7Ptr top = doc7 ? doc7->TopPart : nullptr;
-		K7::IMateConstraints3DPtr mates = top ? top->MateConstraints : nullptr;
+		K7::IMateConstraints3DPtr mates = MateConstraints();
 		if (!obj1 || !obj2 || !mates) return false;
 		K7::IMateConstraint3DPtr mate = mates->Add((KConst3D::MateConstraintType)type);
 		if (!mate) return false;
