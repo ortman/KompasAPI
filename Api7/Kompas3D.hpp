@@ -3,6 +3,9 @@
 
 #include "ComKompas.h"
 #include <cctype>
+#include <cmath>
+#include <limits>
+#include <type_traits>
 #include "../Include/Kompas3D.h"
 #include "Doc3D.hpp"
 #include "Drawing.hpp"
@@ -82,8 +85,109 @@ public:
 
 class Kompas3DApi7 : public Kompas3D::Kompas3DImpl {
 private:
+	class LibraryParametersDispatch final : public IDispatch {
+		LONG refCount = 1;
+		std::vector<std::pair<std::wstring, _variant_t>> properties;
+
+		DISPID FindProperty(const wchar_t* name) const {
+			for (size_t index = 0; index < properties.size(); ++index) {
+				if (CompareStringOrdinal(properties[index].first.c_str(), -1, name, -1, TRUE) == CSTR_EQUAL) {
+					return static_cast<DISPID>(index + 1);
+				}
+			}
+			return DISPID_UNKNOWN;
+		}
+
+	public:
+		explicit LibraryParametersDispatch(const Kompas3D::LibraryParameters& parameters) {
+			properties.reserve(parameters.size());
+			for (const auto& [name, parameter] : parameters) {
+				if (name.empty() || name.find('\0') != std::string::npos) {
+					throw Kompas3DException("Укажите непустое имя параметра команды без нулевых символов");
+				}
+				const _bstr_t property = Utf8ToBstr(name);
+				const wchar_t* wideName = property;
+				if (FindProperty(wideName) != DISPID_UNKNOWN) {
+					throw Kompas3DException("Повторяется имя параметра команды: " + name);
+				}
+				properties.emplace_back(wideName, std::visit([](const auto& value) -> _variant_t {
+					if constexpr (std::is_same_v<std::decay_t<decltype(value)>, std::string>) {
+						return _variant_t(Utf8ToBstr(value));
+					} else if constexpr (std::is_same_v<std::decay_t<decltype(value)>, int>) {
+						return _variant_t(static_cast<long>(value));
+					} else {
+						return _variant_t(value);
+					}
+				}, parameter));
+			}
+		}
+
+		STDMETHODIMP QueryInterface(REFIID iid, void** object) override {
+			if (!object) return E_POINTER;
+			*object = nullptr;
+			if (iid != IID_IUnknown && iid != IID_IDispatch) return E_NOINTERFACE;
+			*object = static_cast<IDispatch*>(this);
+			AddRef();
+			return S_OK;
+		}
+
+		STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&refCount); }
+		STDMETHODIMP_(ULONG) Release() override {
+			const ULONG remaining = InterlockedDecrement(&refCount);
+			if (remaining == 0) delete this;
+			return remaining;
+		}
+
+		STDMETHODIMP GetTypeInfoCount(UINT* count) override {
+			if (!count) return E_POINTER;
+			*count = 0;
+			return S_OK;
+		}
+
+		STDMETHODIMP GetTypeInfo(UINT, LCID, ITypeInfo**) override { return DISP_E_BADINDEX; }
+
+		STDMETHODIMP GetIDsOfNames(REFIID iid, LPOLESTR* names, UINT count, LCID, DISPID* ids) override {
+			if (iid != IID_NULL) return DISP_E_UNKNOWNINTERFACE;
+			if (!names || !ids) return E_POINTER;
+			if (!count || !names[0]) return E_INVALIDARG;
+
+			ids[0] = FindProperty(names[0]);
+			for (UINT index = 1; index < count; ++index) ids[index] = DISPID_UNKNOWN;
+			return count == 1 && ids[0] != DISPID_UNKNOWN ? S_OK : DISP_E_UNKNOWNNAME;
+		}
+
+		STDMETHODIMP Invoke(DISPID id, REFIID iid, LCID, WORD flags, DISPPARAMS* args,
+		                    VARIANT* result, EXCEPINFO*, UINT*) override {
+			if (iid != IID_NULL) return DISP_E_UNKNOWNINTERFACE;
+			if (!(flags & DISPATCH_PROPERTYGET) || id <= 0 || static_cast<size_t>(id) > properties.size()) {
+				return DISP_E_MEMBERNOTFOUND;
+			}
+			if (args && (args->cArgs || args->cNamedArgs)) return DISP_E_BADPARAMCOUNT;
+			if (!result) return S_OK;
+
+			VariantInit(result);
+			return VariantCopy(result, &properties[id - 1].second);
+		}
+	};
+
 	bool comInit = false;
 	KompasObjectNotifyLoc kompasNotify;
+
+	static IDispatch* LibraryParameterSource() {
+		try {
+			K7::ILibraryManagerPtr manager = ComEvent::kompas7 ? ComEvent::kompas7->LibraryManager : nullptr;
+			K7::IProceduresLibraryPtr library = manager ? manager->CurrentLibrary : nullptr;
+			if (!library) return nullptr;
+
+			// SDK возвращает заимствованный указатель на время вызова команды.
+			IDispatch* source = nullptr;
+			HRESULT hr = library->get_ExternalInterface(&source);
+			if (FAILED(hr)) throw _com_error(hr);
+			return source;
+		} catch (const _com_error&) {
+			throw Kompas3DException("Ошибка API КОМПАС-3D при получении параметров команды библиотеки");
+		}
+	}
 
 public:
 	Kompas3DApi7(IDispatch *k5) {
@@ -292,6 +396,87 @@ public:
 		return ComEvent::kompas5 ? Kompas3D::Cp1251ToUtf8(ComEvent::kompas5->ksSystemPath(type)) : std::string();
 	}
 	
+	bool ExecuteLibraryCommand(std::variant<std::string_view, int> library, int commandId,
+	                           const Kompas3D::LibraryParameters& parameters) override {
+		const auto* libraryId = std::get_if<int>(&library);
+		const std::string label = libraryId ? "ID " + std::to_string(*libraryId) :
+		                                      "\"" + std::string(std::get<std::string_view>(library)) + "\"";
+		try {
+			K7::ILibraryManagerPtr manager = ComEvent::kompas7 ? ComEvent::kompas7->LibraryManager : nullptr;
+			K7::IProceduresLibrariesPtr libraries = manager ? manager->ProceduresLibraries : nullptr;
+			if (!libraries) throw Kompas3DException("Не удалось получить список прикладных библиотек КОМПАС-3D");
+
+			K7::IProceduresLibraryPtr target;
+			if (libraryId) {
+				const long count = libraries->Count;
+				for (long index = 0; index < count; ++index) {
+					K7::IProceduresLibraryPtr candidate = libraries->GetItem(_variant_t(index));
+					if (candidate && candidate->UniqueId == *libraryId) {
+						target = candidate;
+						break;
+					}
+				}
+			} else {
+				target = libraries->GetItem(_variant_t(Utf8ToBstr(std::string(std::get<std::string_view>(library)))));
+			}
+			if (!target) throw Kompas3DException("Прикладная библиотека не найдена: " + label);
+
+			IDispatchPtr external;
+			if (!parameters.empty()) external.Attach(new LibraryParametersDispatch(parameters));
+			return target->Execute(commandId, external, VARIANT_FALSE) != VARIANT_FALSE;
+		} catch (const _com_error&) {
+			throw Kompas3DException("Ошибка API КОМПАС-3D при вызове команды " +
+			                        std::to_string(commandId) + " библиотеки " + label);
+		}
+	}
+
+	bool HasLibraryParameters() override { return LibraryParameterSource() != nullptr; }
+
+	bool ReadLibraryParameter(std::string_view name, LibraryParameter& value) override {
+		IDispatch* source = LibraryParameterSource();
+		if (!source) return false;
+
+		const std::string label = "Параметр команды \"" + std::string(name) + "\": ";
+		_bstr_t property = Utf8ToBstr(std::string(name));
+		wchar_t* propertyName = property;
+		DISPID id;
+		HRESULT hr = source->GetIDsOfNames(IID_NULL, &propertyName, 1, LOCALE_USER_DEFAULT, &id);
+		if (hr == DISP_E_UNKNOWNNAME) return false;
+		if (FAILED(hr)) throw Kompas3DException(label + "не удалось найти свойство");
+
+		DISPPARAMS noArguments{};
+		_variant_t raw;
+		hr = source->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET,
+		                    &noArguments, &raw, nullptr, nullptr);
+		if (FAILED(hr)) throw Kompas3DException(label + "не удалось прочитать свойство");
+
+		std::visit([&](auto& result) {
+			using T = std::decay_t<decltype(result)>;
+			constexpr VARTYPE type = std::is_same_v<T, std::string> ? VT_BSTR :
+			                         std::is_same_v<T, bool> ? VT_BOOL : VT_R8;
+			_variant_t converted;
+			if (raw.vt == VT_EMPTY || raw.vt == VT_NULL ||
+			    FAILED(VariantChangeType(&converted, &raw, VARIANT_NOVALUEPROP, type))) {
+				throw Kompas3DException(label + "значение не приводится к запрошенному типу");
+			}
+			if constexpr (std::is_same_v<T, int>) {
+				const double number = converted.dblVal;
+				if (!std::isfinite(number) || std::trunc(number) != number ||
+				    number < (std::numeric_limits<int>::min)() || number > (std::numeric_limits<int>::max)()) {
+					throw Kompas3DException(label + "ожидается целое число в диапазоне int");
+				}
+				result = static_cast<int>(number);
+			} else if constexpr (std::is_same_v<T, double>) {
+				result = converted.dblVal;
+			} else if constexpr (std::is_same_v<T, std::string>) {
+				result = BstrToUtf8(converted.bstrVal);
+			} else {
+				result = converted.boolVal != VARIANT_FALSE;
+			}
+		}, value);
+		return true;
+	}
+
 	std::unique_ptr<Panel::PanelImpl> CreatePanel() override {
 		if (!ComEvent::kompas7) return nullptr;
 		return std::make_unique<PanelApi7>();

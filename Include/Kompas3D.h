@@ -23,10 +23,20 @@
 
 #include "Panel.h"
 
+#include <map>
+#include <optional>
+#include <string_view>
+#include <variant>
+
 class Kompas3D {
 public:
+	using LibraryParameter = std::variant<int, double, std::string, bool>;
+	using LibraryParameters = std::map<std::string, LibraryParameter>;
+
 	class Kompas3DImpl {
 	public:
+		using LibraryParameter = Kompas3D::LibraryParameter;
+
 		virtual Doc3D GetActiveDocument3D() { return Doc3D(); }
 		virtual Doc3D Open3D(std::string path, bool visible) { return Doc3D(); }
 		virtual Doc3D New3D(bool assembly, bool visible) { return Doc3D(); }
@@ -41,6 +51,12 @@ public:
 		virtual void Message(const std::string& txt) {}
 		virtual void Error(const std::string& txt) {}
 		virtual std::string SystemPath(long type) { return std::string(); }
+		virtual bool ExecuteLibraryCommand(std::variant<std::string_view, int> library, int commandId,
+		                                   const LibraryParameters& parameters) {
+			throw Kompas3DException("Запуск команд библиотек требует подключения через API7");
+		}
+		virtual bool HasLibraryParameters() { return false; }
+		virtual bool ReadLibraryParameter(std::string_view name, LibraryParameter& value) { return false; }
 		virtual std::unique_ptr<Panel::PanelImpl> CreatePanel() { return nullptr; }
 		virtual ~Kompas3DImpl() = default;
 	};
@@ -77,6 +93,24 @@ public:
 	static std::string SystemPath(long type) { return kompas->SystemPath(type); }
 	static std::unique_ptr<Panel::PanelImpl> CreatePanel() { return kompas->CreatePanel(); }
 	static std::string ConfigPath() { return SystemPath(3 /*ksConfigurations*/); }
+	// Синхронный вызов команды прикладной библиотеки по имени или по её UniqueId.
+	static bool ExecuteLibraryCommand(std::string_view libraryName, int commandId,
+	                                  const LibraryParameters& parameters = {}) {
+		return kompas->ExecuteLibraryCommand(libraryName, commandId, parameters);
+	}
+	static bool ExecuteLibraryCommand(int libraryId, int commandId,
+	                                  const LibraryParameters& parameters = {}) {
+		return kompas->ExecuteLibraryCommand(libraryId, commandId, parameters);
+	}
+	// Внешние параметры доступны во время выполнения команды библиотеки.
+	static bool HasLibraryParameters() { return kompas->HasLibraryParameters(); }
+	// T: int, double, std::string (UTF-8) или bool. Если свойства нет, возвращает nullopt.
+	template <typename T>
+	static std::optional<T> GetLibraryParameter(std::string_view name) {
+		Kompas3DImpl::LibraryParameter value(std::in_place_type<T>);
+		if (!kompas->ReadLibraryParameter(name, value)) return std::nullopt;
+		return std::get<T>(std::move(value));
+	}
 	static void RunCommand(uint32_t comm);
 	static std::string Cp1251ToUtf8(const char* cp1251Str);
 	static std::string Utf8ToCp1251(const std::string& utf8Str);

@@ -2,9 +2,20 @@
 
 #include "../../Include/Node/NodeMacro.h"
 #include "../Node.hpp"
+#include <cstring>
+#include <limits>
 
 class NodeMacroApi7 : public NodeApi7, public NodeMacro::NodeMacroImpl {
-public :
+	static _variant_t MakeByteArray(ULONG size) {
+		_variant_t result;
+		if (SAFEARRAY* array = SafeArrayCreateVector(VT_UI1, 0, size)) {
+			result.vt = VT_ARRAY | VT_UI1;
+			result.parray = array;
+		}
+		return result;
+	}
+
+public:
 	NodeMacroApi7(K5::ksEntityPtr e, IDispatchPtr d) : NodeApi7(e, d) {}
 	void Show(bool show) override {
 		K5::ksMacro3DDefinitionPtr d = def;
@@ -33,63 +44,46 @@ public :
 		}
 		return nodes;
 	}
-	bool SetUserParam(void* param, size_t size, int cmd) override {
-		K5::ksUserParamPtr pParam = ComEvent::kompas5->GetParamStruct(KConst::ko_UserParam);
-		if (pParam) {
-			pParam->Init();
-			if (K5::ksMacro3DDefinitionPtr d = def) {
-				pParam->libName  = "Kompas 3D Print";
-				pParam->fileName = "Kompas3DPrint.rtw";
-				pParam->number = cmd;
-				
-				SAFEARRAY* pSafeArray = SafeArrayCreateVector(VT_UI1, 0, (ULONG)size);
-				if (pSafeArray) {
-					// 2. Копируем данные БЕЗ SafeArrayAccessData (для одномерных массивов pvData доступен напрямую)
-					if (pSafeArray->pvData) {
-						memcpy(pSafeArray->pvData, param, size);
-					}
-					VARIANT var;
-					var.vt = VT_ARRAY | VT_UI1;
-					var.parray = pSafeArray;
-					pParam->UserParams = _variant_t(var, false);
-					return d->SetUserParam(pParam);
-				}
-			}
+	bool SetUserParam(const void* param, size_t size, int cmd,
+	                  std::string_view libName, std::string_view fileName) override {
+		K5::ksMacro3DDefinitionPtr d = def;
+		if (!d || !ComEvent::kompas5 || !param || !size || size > (std::numeric_limits<ULONG>::max)()) {
+			return false;
 		}
-		return false;
+		K5::ksUserParamPtr params = ComEvent::kompas5->GetParamStruct(KConst::ko_UserParam);
+		if (!params || !params->Init()) return false;
+
+		_variant_t bytes = MakeByteArray(static_cast<ULONG>(size));
+		if (bytes.vt == VT_EMPTY || !bytes.parray->pvData) return false;
+		std::memcpy(bytes.parray->pvData, param, size);
+
+		if (!libName.empty()) params->libName = Utf8ToBstr(std::string(libName));
+		if (!fileName.empty()) params->fileName = Utf8ToBstr(std::string(fileName));
+		params->number = cmd;
+		params->UserParams = bytes;
+		return d->SetUserParam(params) != VARIANT_FALSE;
 	}
+
 	bool GetUserParam(void* param, size_t size) override {
-		if (!param || size == 0) return false;
-		if (K5::ksUserParamPtr pParam = ComEvent::kompas5->GetParamStruct(KConst::ko_UserParam)) {
-			pParam->Init();
-			if (K5::ksMacro3DDefinitionPtr d = def) {
-				// Инициализируем структуру теми же библиотечными данными для поиска
-				pParam->libName  = "Kompas 3D Print";
-				pParam->fileName = "Kompas3DPrint.rtw";
-				
-				// Запрашиваем параметры у макрообъекта
-				if (d->GetUserParam(pParam)) {
-					_variant_t var = pParam->UserParams;
-					
-					// Проверяем, что вернулся массив байт
-					if ((var.vt & VT_ARRAY) && (var.vt & VT_UI1) && var.parray) {
-						SAFEARRAY* pSafeArray = var.parray;
-						
-						// Вычисляем размер данных в SafeArray
-						long lBound, uBound;
-						SafeArrayGetLBound(pSafeArray, 1, &lBound);
-						SafeArrayGetUBound(pSafeArray, 1, &uBound);
-						size_t actualSize = (uBound - lBound + 1);
-						
-						// Проверяем, достаточно ли места в целевом буфере
-						if (actualSize <= size && pSafeArray->pvData) {
-							memcpy(param, pSafeArray->pvData, actualSize);
-							return true;
-						}
-					}
-				}
-			}
+		K5::ksMacro3DDefinitionPtr d = def;
+		if (!d || !ComEvent::kompas5 || !param || !size) return false;
+
+		const long storedSize = d->GetUserParamSize();
+		if (storedSize <= 0 || static_cast<size_t>(storedSize) > size) return false;
+
+		K5::ksUserParamPtr params = ComEvent::kompas5->GetParamStruct(KConst::ko_UserParam);
+		if (!params || !params->Init()) return false;
+		_variant_t buffer = MakeByteArray(static_cast<ULONG>(storedSize));
+		if (buffer.vt == VT_EMPTY) return false;
+		params->UserParams = buffer;
+		if (!d->GetUserParam(params)) return false;
+
+		const _variant_t bytes = params->UserParams;
+		if (bytes.vt != (VT_ARRAY | VT_UI1) || !bytes.parray || SafeArrayGetDim(bytes.parray) != 1 ||
+		    !bytes.parray->pvData || bytes.parray->rgsabound[0].cElements != static_cast<ULONG>(storedSize)) {
+			return false;
 		}
-		return false;
+		std::memcpy(param, bytes.parray->pvData, static_cast<size_t>(storedSize));
+		return true;
 	}
 };

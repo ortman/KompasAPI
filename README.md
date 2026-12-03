@@ -114,6 +114,18 @@ for (Node& node : part.GetNodes()) {
 `RunCommand(id)` реализует **приложение**, а не библиотека — это диспетчер команд меню,
 который вызывает КОМПАС.
 
+`Kompas3D::ExecuteLibraryCommand(libraryName, commandId, parameters)` синхронно вызывает
+команду прикладной библиотеки через API7. Вместо имени можно передать её `UniqueId`.
+`Kompas3D::LibraryParameters` хранит именованные значения `int`, `double`, `std::string`
+и `bool`. Пустая карта вызывает команду без внешнего интерфейса. Метод возвращает результат
+`ILibrary::Execute` и сообщает об отсутствии библиотеки или ошибке COM через `Kompas3DException`.
+
+В обработчике команды `HasLibraryParameters()` проверяет наличие внешнего интерфейса,
+переданного через `ILibrary::Execute`. `GetLibraryParameter<T>(name)` читает свойство по имени
+и возвращает `std::optional<T>`. Поддерживаются `int`, `double`, `bool` и строки UTF-8
+(`std::string`). При отсутствии свойства возвращается `std::nullopt`. Ошибка чтения или
+преобразования вызывает `Kompas3DException`. Дробные значения при запросе `int` отклоняются.
+
 ### `Doc3D` — документ-модель
 
 `GetPath`, `IsPart`, `GetTopPart`, `GetEditMacroObject`, `Save`, `SaveAs`, `Reopen`, `Close`,
@@ -252,6 +264,11 @@ assembly.AddMateConstraint(MateConcentric, gearBore, shaftCylinder, MateDirUndef
 | `CylindricSpiral` | 56 | цилиндрическая спираль |
 | `ThreadDesignation` | 58 | условное изображение резьбы: создание на цилиндрической грани (`Params` — номинал, шаг, длина или на всю длину, левая; начальная грань-торец), чтение, правка длины через `SetParamMap` |
 | `NodeMacro` | 63 | макрообъект (группировка операций, свои параметры) |
+
+`NodeMacro::SetUserParam(data, size, cmd, libName, fileName)` сохраняет данные и привязку
+к команде редактирования. Если имена опущены, КОМПАС подставляет значения из текущей библиотеки.
+Для записи из обработчика панели передавайте имя библиотеки и имя её файла явно.
+`GetUserParam(data, size)` читает сохранённые данные без указания библиотеки.
 
 `Sketch::GetPlacement()` — начало и оси эскиза в координатах модели (в том числе на грани).
 Определение эскиза (общий 2D-слой `Annotation2D.h`): `GetItems` (объекты со ссылками),
