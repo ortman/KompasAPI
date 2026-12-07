@@ -456,7 +456,11 @@ public:
 		if (!comp) return Part();
 		if (embodiment >= 0) {
 			K7::IEmbodimentsManagerPtr em = comp;
-			if (!em || !em->SetCurrentEmbodiment(embodiment)) {
+			// В v23 SetCurrentEmbodiment выбирает исполнение, а Update применяет его к компоненту.
+			if (!em || !em->SetCurrentEmbodiment(embodiment) || !comp->Update()) {
+				if (K7::IKompasDocument1Ptr owner = doc7) {
+					owner->Delete(_variant_t(static_cast<IDispatch*>(comp.GetInterfacePtr())));
+				}
 				throw Kompas3DException("Не могу выбрать исполнение компонента: " + filePath);
 			}
 		}

@@ -224,6 +224,18 @@ public:
 	bool ClearMateConstraints() override {
 		if (!proc3D) return false;
 		K7::IMateConstraints3DPtr mates = proc3D->MateConstraints;
-		return mates && mates->DeleteTemporaryMateConstraints();
+		if (!mates) return false;
+
+		// Метод появился в v24. Вызов через IDispatch позволяет проверить его наличие в v23.
+		wchar_t member[] = L"DeleteTemporaryMateConstraints";
+		wchar_t* name = member;
+		DISPID id;
+		if (FAILED(mates->GetIDsOfNames(IID_NULL, &name, 1, LOCALE_USER_DEFAULT, &id))) return false;
+
+		DISPPARAMS args{};
+		_variant_t result;
+		return SUCCEEDED(mates->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD,
+		                               &args, &result, nullptr, nullptr)) &&
+		       result.vt == VT_BOOL && result.boolVal != VARIANT_FALSE;
 	}
 };
