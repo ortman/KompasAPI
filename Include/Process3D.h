@@ -111,6 +111,9 @@ public:
 class Doc3D;
 class KProcess3D : public Panel {
 public:
+	struct CursorRay {
+		Vertex::Point3D origin, direction;
+	};
 	// Реализация процесса. Она же — реализация панели свойств процесса:
 	// у процесса своя панель (IProcessParam), а не отдельный IPropertyManager
 	class Process3DImpl : public Panel::PanelImpl {
@@ -118,6 +121,11 @@ public:
 		virtual void SetOwner(KProcess3D* owner) = 0;
 		virtual bool Run(bool modal, bool postMessage) = 0;
 		virtual bool Stop() = 0;
+		virtual bool SetPreviewModel(const Part& part) { return false; }
+		virtual bool SetPreviewPlacement(const Part::Placement& placement) { return false; }
+		virtual std::optional<CursorRay> GetCursorRay() { return std::nullopt; }
+		virtual bool ToAssemblyCoordinates(const Node& object, Vertex::Point3D& point,
+		                                   Vertex::Point3D& direction) { return false; }
 		virtual void SetPhantom(const Part& part) = 0;
 		virtual Part GetPhantom() = 0;
 		virtual void SetCaption(const std::string& caption) = 0;
@@ -146,6 +154,10 @@ public:
 
 	bool Run(bool prop, bool cmd);
 	bool Stop();
+	bool SetPreviewModel(const Part& part);
+	bool SetPreviewPlacement(const Part::Placement& placement);
+	std::optional<CursorRay> GetCursorRay();
+	bool ToAssemblyCoordinates(const Node& object, Vertex::Point3D& point, Vertex::Point3D& direction);
 	void SetPhantom(const Part& part);
 	Part GetPhantom();
 	MateConstraint AddMateConstraint(MateType type, Node&& object1, Node&& object2,
@@ -180,6 +192,27 @@ inline bool KProcess3D::Run(bool prop, bool cmd) {
 inline bool KProcess3D::Stop() {
 	Process3DImpl* proc = Proc();
 	return proc ? proc->Stop() : false;
+}
+
+inline bool KProcess3D::SetPreviewModel(const Part& part) {
+	Process3DImpl* proc = Proc();
+	return proc && proc->SetPreviewModel(part);
+}
+
+inline bool KProcess3D::SetPreviewPlacement(const Part::Placement& placement) {
+	Process3DImpl* proc = Proc();
+	return proc && proc->SetPreviewPlacement(placement);
+}
+
+inline std::optional<KProcess3D::CursorRay> KProcess3D::GetCursorRay() {
+	Process3DImpl* proc = Proc();
+	return proc ? proc->GetCursorRay() : std::nullopt;
+}
+
+inline bool KProcess3D::ToAssemblyCoordinates(const Node& object, Vertex::Point3D& point,
+                                            Vertex::Point3D& direction) {
+	Process3DImpl* proc = Proc();
+	return proc && proc->ToAssemblyCoordinates(object, point, direction);
 }
 
 inline void KProcess3D::SetPhantom(const Part& part) {

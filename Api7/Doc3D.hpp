@@ -339,11 +339,15 @@ public:
 		if (K7::IEmbodimentsManagerPtr em = ToApi7<K7::IEmbodimentsManagerPtr>(doc)) {
 			if (i < em->EmbodimentCount) {
 				if (K7::IEmbodimentPtr e = em->Embodiment[i]) {
-					std::string name = Kompas3D::Cp1251ToUtf8(e->GetMarking(KConst::ksVMEmbodimentNumber, false));
-					size_t eName = name.find_last_not_of(" \t\n\r");
-					if (eName != std::string::npos) name = name.substr(0, eName + 1);
-					size_t sName = name.find_first_not_of(" \t\n\r-");
-					if (sName != std::string::npos) return name.substr(sName);
+					std::string name = BstrToUtf8(e->GetMarking(KConst::ksVMEmbodimentNumber, VARIANT_FALSE));
+					size_t start = name.find_first_not_of(" \t\n\r-");
+					if (start == std::string::npos) {
+						name = BstrToUtf8(e->GetMarking(KConst::ksVMBaseMarking, VARIANT_FALSE));
+						start = name.find_first_not_of(" \t\n\r");
+					}
+					if (start != std::string::npos) {
+						return name.substr(start, name.find_last_not_of(" \t\n\r") - start + 1);
+					}
 				}
 			}
 		}
@@ -456,8 +460,9 @@ public:
 		if (!comp) return Part();
 		if (embodiment >= 0) {
 			K7::IEmbodimentsManagerPtr em = comp;
-			// В v23 SetCurrentEmbodiment выбирает исполнение, а Update применяет его к компоненту.
-			if (!em || !em->SetCurrentEmbodiment(embodiment) || !comp->Update()) {
+			// Update применяет новое исполнение и возвращает false, если исполнение уже выбрано.
+			if (!em || (em->CurrentEmbodimentIndex != embodiment &&
+			            (!em->SetCurrentEmbodiment(embodiment) || !comp->Update()))) {
 				if (K7::IKompasDocument1Ptr owner = doc7) {
 					owner->Delete(_variant_t(static_cast<IDispatch*>(comp.GetInterfacePtr())));
 				}

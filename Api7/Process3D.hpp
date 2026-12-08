@@ -102,6 +102,57 @@ private:
 	KProcess3D* owner = nullptr;
 	Process3DNotifyLoc* procEvent = nullptr;
 	PropertyManagerNotifyLoc* paramEvent = nullptr;
+	K7::IExternalTessellationObjectPtr previewMesh;
+	K7::IDocumentFramePtr previewFrame;
+	bool previewVisible = false;
+
+	K7::IDocumentFramePtr ActiveFrame() const {
+		K7::IKompasDocumentPtr document = ToApi7<K7::IKompasDocumentPtr>(doc);
+		K7::IDocumentFramesPtr frames = document ? document->DocumentFrames : nullptr;
+		for (long i = 0; frames && i < frames->Count; ++i) {
+			K7::IDocumentFramePtr frame = frames->GetItem(_variant_t(i));
+			if (frame && frame->Active) return frame;
+		}
+		return nullptr;
+	}
+
+	template <typename T>
+	static std::vector<T> ReadMeshArray(const _variant_t& value, VARTYPE type) {
+		if (value.vt != (VT_ARRAY | type) || !value.parray || SafeArrayGetDim(value.parray) != 1)
+			return {};
+		LONG lo = 0, hi = -1;
+		if (FAILED(SafeArrayGetLBound(value.parray, 1, &lo)) ||
+		    FAILED(SafeArrayGetUBound(value.parray, 1, &hi)) || hi < lo) return {};
+		std::vector<T> result(static_cast<std::size_t>(hi - lo) + 1);
+		for (LONG i = lo; i <= hi; ++i) {
+			if (FAILED(SafeArrayGetElement(value.parray, &i, &result[i - lo]))) return {};
+		}
+		return result;
+	}
+
+	template <typename T>
+	static _variant_t MeshArray(const T* values, size_t count, VARTYPE type) {
+		_variant_t array;
+		SAFEARRAY* data = SafeArrayCreateVector(type, 0, static_cast<ULONG>(count));
+		if (!data) return array;
+		array.vt = VT_ARRAY | type;
+		array.parray = data;
+		T* target = nullptr;
+		if (FAILED(SafeArrayAccessData(data, reinterpret_cast<void**>(&target)))) return _variant_t();
+		std::copy_n(values, count, target);
+		SafeArrayUnaccessData(data);
+		return array;
+	}
+
+	void ClearPreview() {
+		if (!previewMesh) return;
+		VARIANT_BOOL deleted = VARIANT_FALSE;
+		previewMesh->raw_Delete(&deleted);
+		previewMesh = nullptr;
+		if (previewVisible && previewFrame) previewFrame->raw_RefreshWindow();
+		previewVisible = false;
+		previewFrame = nullptr;
+	}
 
 	K7::IProcessPtr Process() {
 		K7::IProcessPtr proc = proc3D;
@@ -113,6 +164,7 @@ public:
 	Process3DApi7(K5::ksDocument3DPtr d, K7::IProcess3DPtr p) : doc(d), proc3D(p) {}
 
 	~Process3DApi7() override {
+		ClearPreview();
 		if (paramEvent) {
 			if (procParam) paramEvent->Unsubscribe(procParam);
 			delete paramEvent;
@@ -174,6 +226,103 @@ public:
 
 	bool Stop() override {
 		return Process()->Stop();
+	}
+
+	bool SetPreviewModel(const Part& part) override {
+		ClearPreview();
+		const PartApi7* constPart = dynamic_cast<const PartApi7*>(part.part.get());
+		if (!constPart || !constPart->part) return false;
+		PartApi7 model(constPart->doc, constPart->part);
+
+		std::vector<double> points, normals;
+		std::vector<LONG> indices;
+		for (Face& face : model.GetFaces()) {
+			const auto* node = dynamic_cast<const NodeApi7*>(face.node.get());
+			K7::IFacePtr sdkFace = node ? ToApi7<K7::IFacePtr>(node->def) : nullptr;
+			K7::ITessellation7Ptr tessellation = sdkFace ? sdkFace->Tessellation : nullptr;
+			if (!tessellation) continue;
+			_variant_t framePoints, frameIndices, frameNormals;
+			if (!tessellation->GetFacetPoints(&framePoints, &frameIndices, &frameNormals)) {
+				if (!tessellation->RebuildTessellation() ||
+				    !tessellation->GetFacetPoints(&framePoints, &frameIndices, &frameNormals)) continue;
+			}
+			const auto vertices = ReadMeshArray<double>(framePoints, VT_R8);
+			const auto triangles = ReadMeshArray<LONG>(frameIndices, VT_I4);
+			const auto directions = ReadMeshArray<double>(frameNormals, VT_R8);
+			if (vertices.empty() || triangles.empty() || vertices.size() != directions.size()) continue;
+			const LONG base = static_cast<LONG>(points.size() / 3);
+			for (LONG index : triangles) indices.push_back(base + index);
+			points.insert(points.end(), vertices.begin(), vertices.end());
+			normals.insert(normals.end(), directions.begin(), directions.end());
+		}
+		if (indices.empty()) return false;
+		K7::IKompasDocument3DPtr document = ToApi7<K7::IKompasDocument3DPtr>(doc);
+		K7::IExternalTessellationManagerPtr manager = document;
+		if (!manager) return false;
+		previewMesh = manager->Add();
+		if (!previewMesh) return false;
+		previewMesh->NonPickable = VARIANT_TRUE;
+		previewMesh->SetAdvancedColor(RGB(160, 170, 180), 0.5, 0.7, 0.25, 0.4, 0.15, 0.0);
+		if (previewMesh->SetTessellation(MeshArray(points.data(), points.size(), VT_R8),
+		                                MeshArray(indices.data(), indices.size(), VT_I4),
+		                                MeshArray(normals.data(), normals.size(), VT_R8), _variant_t()))
+			return true;
+		ClearPreview();
+		return false;
+	}
+
+	bool SetPreviewPlacement(const Part::Placement& p) override {
+		if (!previewMesh) return false;
+		K7::IDocumentFramePtr frame = ActiveFrame();
+		if (!frame) return false;
+		const double matrix[] = {
+			p.x.x, p.x.y, p.x.z, 0,
+			p.y.x, p.y.y, p.y.z, 0,
+			p.z.x, p.z.y, p.z.z, 0,
+			p.origin.x, p.origin.y, p.origin.z, 1
+		};
+		if (!previewMesh->SetPlaces(MeshArray(matrix, 16, VT_R8))) return false;
+		if (!previewVisible || previewFrame != frame) {
+			if (previewVisible && previewFrame) previewMesh->PutVisible(previewFrame, VARIANT_FALSE);
+			previewMesh->PutVisible(frame, VARIANT_TRUE);
+			previewFrame = frame;
+			previewVisible = true;
+		}
+		frame->RefreshWindow();
+		return true;
+	}
+
+	std::optional<KProcess3D::CursorRay> GetCursorRay() override {
+		POINT cursor{};
+		if (!::GetCursorPos(&cursor)) return std::nullopt;
+		K7::IDocumentFramePtr frame = ActiveFrame();
+		if (!frame) return std::nullopt;
+		RECT area{};
+		if (!frame->GetWorkAreaRect(&area.left, &area.top, &area.right, &area.bottom) ||
+		    !::PtInRect(&area, cursor)) return std::nullopt;
+		HWND window = reinterpret_cast<HWND>(static_cast<ULONG_PTR>(frame->GetHWND()));
+		if (!::ScreenToClient(window, &cursor)) return std::nullopt;
+
+		KProcess3D::CursorRay ray{};
+		if (frame->GetPickRay(cursor.x, cursor.y, &ray.origin.x, &ray.origin.y, &ray.origin.z,
+		                     &ray.direction.x, &ray.direction.y, &ray.direction.z)) return ray;
+		return std::nullopt;
+	}
+
+	bool ToAssemblyCoordinates(const Node& object, Vertex::Point3D& point,
+	                           Vertex::Point3D& direction) override {
+		const NodeApi7* node = dynamic_cast<const NodeApi7*>(object.node.get());
+		K7::IModelObjectPtr model = node ? ToApi7<K7::IModelObjectPtr>(node->def) : nullptr;
+		K7::IPart7Ptr component = model ? model->Part : nullptr;
+		K7::IKompasDocument3DPtr document = ToApi7<K7::IKompasDocument3DPtr>(doc);
+		K7::IPart7Ptr top = document ? document->TopPart : nullptr;
+		if (!component || !top) return false;
+		if (top == component) return true;
+		Vertex::Point3D tip{point.x + direction.x, point.y + direction.y, point.z + direction.z};
+		if (!top->TransformPoint(&point.x, &point.y, &point.z, component) ||
+		    !top->TransformPoint(&tip.x, &tip.y, &tip.z, component)) return false;
+		direction = {tip.x - point.x, tip.y - point.y, tip.z - point.z};
+		return true;
 	}
 
 	void SetPhantom(const Part& part) override {
